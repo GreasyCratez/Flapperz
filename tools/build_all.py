@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Flapperz: test, build, skin, validate and package with Akai's MPC Plugin SDK."""
+import os
+import shutil
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROJ = os.path.dirname(HERE)
+SDK = os.path.abspath(os.environ.get("MPC_SDK") or os.path.join(PROJ, "..", ".."))
+HANDBOOK = os.path.join(SDK, "plugins", "GreasyCratez-Handbook")
+NAME = "Flapperz"
+SLUG = "flapperz"
+
+
+def step(title, cmd, cwd=None):
+    print("== " + title, flush=True)
+    r = subprocess.call(cmd, cwd=cwd)
+    if r != 0:
+        sys.exit("FAILED: " + title)
+
+
+def main():
+    if not os.path.isfile(os.path.join(SDK, "tools", "build.py")):
+        sys.exit("No MPC Plugin SDK at %s: put this folder in <sdk>/plugins/ or set MPC_SDK." % SDK)
+    step("DSP & flight unit tests", [sys.executable, os.path.join(HERE, "run_tests.py")])
+    if len(sys.argv) > 1 and sys.argv[1] == "test":
+        return
+
+    build = [sys.executable, os.path.join(SDK, "tools", "build.py"), PROJ]
+    shutil.rmtree(os.path.join(PROJ, "skins"), ignore_errors=True)
+    step("native build (parameter list for the skin)", build + ["--target", "native"])
+    step("skin: retro sky arcade (Menu, Playfield, High Scores, Options, Game Over)",
+         [sys.executable, os.path.join(HERE, "make_skin.py"),
+          os.path.join(PROJ, "build", "params.json"),
+          os.path.join(PROJ, "skins"),
+          "--preview", os.path.join(PROJ, "docs", "skin-preview")])
+    logo_check = os.path.join(HANDBOOK, "tools", "logo_check.py")
+    if os.path.isfile(logo_check):
+        step("logo check (Greasy.wtf mark)", [sys.executable, logo_check, PROJ])
+    step("native + arm32 + arm64 + validate", build)
+
+    ext = ".dll" if os.name == "nt" else (".dylib" if sys.platform == "darwin" else ".so")
+    host = os.path.join(SDK, ".sdk-tools", "host_sim" + (".exe" if os.name == "nt" else ""))
+    step("host_sim (MPC host load sequence & audio test)",
+         [host, os.path.join(PROJ, "build", "native", SLUG + ext), "test",
+          "--wav", os.path.join(PROJ, "build", "test.wav")])
+
+    pcheck = os.path.join(SDK, ".sdk-tools", "preset_report_check" + (".exe" if os.name == "nt" else ""))
+    if os.path.isfile(pcheck):
+        step("preset_report_check", [pcheck, os.path.join(PROJ, "build", "native", SLUG + ext)])
+
+    shutil.rmtree(os.path.join(PROJ, "dist"), ignore_errors=True)
+    step("package (dist/)", [sys.executable, os.path.join(SDK, "tools", "package.py"), PROJ,
+                             "--out", os.path.join(PROJ, "dist")])
+    print("\nOutput: " + os.path.join(PROJ, "build", "GreasyCratez - VST - " + NAME))
+
+
+if __name__ == "__main__":
+    main()

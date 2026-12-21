@@ -1,0 +1,462 @@
+// FlapperzEngine.h - Real-time arcade flap physics engine & retro SFX synth
+// for Akai MPC standalone hardware.
+//
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 GreasyCratez
+//
+// Design:
+//   - Zero heap allocations, locks, or I/O in process() / processBlock().
+//   - ANY MIDI Note On (any pad, any key, any octave) OR touchscreen tap triggers flap().
+//   - Bird vertical position birdY in [0.0 (ground) .. 1.0 (ceiling)], rendered smoothly
+//     via a vertical TrackAndThumb Slider with bird.png.
+//   - 20 scrolling pipe columns (col 0 = left edge .. col 19 = right edge), bird sits at col 4.
+//     Each column frame is 0 (empty sky) or 1..5 (pipe with gap at 5 heights from high to low).
+//   - Collision uses the exact same column index & gap vertical bounds as the rendered pipes.
+
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
+namespace flapperz {
+
+constexpr int kNumCols       = 20;
+constexpr int kBirdCol       = 4;
+constexpr int kNumHighScores = 5;
+constexpr int kMaxSfxVoices  = 10;
+
+enum ScreenMode : int {
+    kScreenMenu     = 0,
+    kScreenPlay     = 1,
+    kScreenScores   = 2,
+    kScreenOptions  = 3,
+    kScreenGameOver = 4
+};
+
+enum Difficulty : int {
+    kDiffEasy   = 0,
+    kDiffNormal = 1,
+    kDiffTurbo  = 2
+};
+
+enum AudioMode : int {
+    kAudioFull    = 0,
+    kAudioSfxOnly = 1,
+    kAudioMute    = 2
+};
+
+// Gap vertical center (in birdY coordinates: 0.0 = ground, 1.0 = top of sky)
+// Matches pipe_col.png frames 1..5!
+// Frame 1 = high gap (near top), Frame 5 = low gap (near ground).
+inline float gapCenterForFrame(int frame) {
+    static constexpr float kCenters[6] = {0.5f, 0.74f, 0.62f, 0.50f, 0.38f, 0.26f};
+    if (frame < 1 || frame > 5) return 0.5f;
+    return kCenters[frame];
+}
+
+// Lightweight polyphonic retro arcade SFX synth
+class FlapSynth {
+public:
+    enum Wave : int { kSine = 0, kTri, kSquare, kNoise };
+
+    struct Voice {
+        bool active = false;
+        Wave wave = kSine;
+        float phase = 0.0f;
+        float freq = 440.0f;
+        float endFreq = 440.0f;
+        float age = 0.0f;
+        float duration = 0.1f;
+        float delay = 0.0f;
+        float gain = 0.25f;
+        float pan = 0.0f;
+    };
+
+    void prepare(double sr) {
+        sr_ = sr > 1000.0 ? static_cast<float>(sr) : 44100.0f;
+        invSr_ = 1.0f / sr_;
+        reset();
+    }
+
+    void reset() {
+        for (int i = 0; i < kMaxSfxVoices; ++i) voices_[i].active = false;
+        rng_ = 0xF1A99E25u;
+    }
+
+    void spawn(Wave w, float f0, float f1, float dur, float gain, float delay = 0.0f, float pan = 0.0f) {
+        int slot = -1;
+        float oldest = -1.0f;
+        for (int i = 0; i < kMaxSfxVoices; ++i) {
+            if (!voices_[i].active) { slot = i; break; }
+            if (voices_[i].age > oldest) { oldest = voices_[i].age; slot = i; }
+        }
+        if (slot < 0) return;
+        Voice& v = voices_[slot];
+        v.active = true;
+        v.wave = w;
+        v.phase = 0.0f;
+        v.freq = f0;
+        v.endFreq = f1;
+        v.age = 0.0f;
+        v.duration = dur > 0.005f ? dur : 0.005f;
+        v.delay = delay > 0.0f ? delay : 0.0f;
+        v.gain = gain;
+        v.pan = pan;
+    }
+
+    // Crisp upward wing-flap whoosh
+    void playFlap() {
+        spawn(kTri,   260.0f, 620.0f, 0.085f, 0.28f, 0.0f, -0.1f);
+        spawn(kNoise, 800.0f, 400.0f, 0.040f, 0.14f, 0.0f,  0.1f);
+    }
+
+    // Classic two-tone score coin ding (B5 -> E6)
+    void playScore() {
+        spawn(kSquare, 987.77f,  987.77f,  0.075f, 0.20f, 0.00f, -0.15f);
+        spawn(kSquare, 1318.51f, 1318.51f, 0.180f, 0.22f, 0.07f,  0.15f);
+    }
+
+    // Level-up sparkle every 10 pipes
+    void playLevelUp() {
+        spawn(kTri, 659.25f, 659.25f, 0.08f, 0.20f, 0.00f, -0.2f);
+        spawn(kTri, 783.99f, 783.99f, 0.08f, 0.20f, 0.08f,  0.2f);
+        spawn(kTri, 1046.5f, 1046.5f, 0.18f, 0.24f, 0.16f,  0.0f);
+    }
+
+    // Pipe / ground crash SMACK + comic fall
+    void playCrash(bool newBest) {
+        spawn(kNoise,  600.0f, 120.0f, 0.09f, 0.42f, 0.00f, 0.0f);
+        spawn(kSine,   220.0f,  58.0f, 0.16f, 0.45f, 0.00f, 0.0f);
+        if (newBest) {
+            spawn(kSquare, 523.25f, 523.25f, 0.09f, 0.20f, 0.18f, -0.2f);
+            spawn(kSquare, 659.25f, 659.25f, 0.09f, 0.20f, 0.27f,  0.2f);
+            spawn(kSquare, 783.99f, 783.99f, 0.09f, 0.20f, 0.36f, -0.2f);
+            spawn(kTri,    1046.5f, 1046.5f, 0.26f, 0.24f, 0.45f,  0.0f);
+        } else {
+            spawn(kTri, 420.0f, 140.0f, 0.28f, 0.24f, 0.10f, 0.0f);
+        }
+    }
+
+    // Playful pitched chirp when pressing keys/pads on Menu/Options
+    void playChirp(int midiNote) {
+        float freq = 261.63f * std::pow(1.059463f, static_cast<float>((midiNote % 24)));
+        spawn(kTri, freq, freq * 1.35f, 0.10f, 0.28f, 0.0f, 0.0f);
+    }
+
+    void render(float* outL, float* outR, int numFrames, float masterGain) {
+        if (masterGain <= 0.0001f) return;
+        for (int n = 0; n < numFrames; ++n) {
+            float sumL = 0.0f, sumR = 0.0f;
+            for (int i = 0; i < kMaxSfxVoices; ++i) {
+                Voice& v = voices_[i];
+                if (!v.active) continue;
+                if (v.delay > 0.0f) { v.delay -= invSr_; continue; }
+                float t = v.age / v.duration;
+                if (t >= 1.0f) { v.active = false; continue; }
+                float f = v.freq + (v.endFreq - v.freq) * t;
+                v.phase += f * invSr_;
+                if (v.phase >= 1.0f) v.phase -= 1.0f;
+
+                float s = 0.0f;
+                switch (v.wave) {
+                    case kSine:   s = std::sin(v.phase * 6.2831853f); break;
+                    case kTri:    s = 4.0f * std::fabs(v.phase - 0.5f) - 1.0f; break;
+                    case kSquare: s = (v.phase < 0.5f ? 0.7f : -0.7f); break;
+                    case kNoise:
+                        rng_ ^= rng_ << 13; rng_ ^= rng_ >> 17; rng_ ^= rng_ << 5;
+                        s = (static_cast<float>(rng_ & 0xFFFFu) / 32768.0f) - 1.0f;
+                        break;
+                }
+                float env = (t < 0.04f) ? (t / 0.04f) : ((1.0f - t) * (1.0f - t));
+                float out = s * env * v.gain;
+                sumL += out * 0.707f * (1.0f - v.pan * 0.5f);
+                sumR += out * 0.707f * (1.0f + v.pan * 0.5f);
+                v.age += invSr_;
+            }
+            outL[n] += std::tanh(sumL * masterGain);
+            outR[n] += std::tanh(sumR * masterGain);
+        }
+    }
+
+private:
+    Voice voices_[kMaxSfxVoices];
+    float sr_ = 44100.0f;
+    float invSr_ = 1.0f / 44100.0f;
+    uint32_t rng_ = 0xF1A99E25u;
+};
+
+class GameEngine {
+public:
+    GameEngine() { resetAll(); }
+
+    void prepare(double sr) {
+        sr_ = sr > 1000.0 ? sr : 44100.0;
+        synth_.prepare(sr_);
+    }
+
+    void resetAll() {
+        screen_ = kScreenMenu;
+        playing_ = false;
+        ready_ = true;
+        birdY_ = 0.55f;
+        birdVel_ = 0.0f;
+        hoverPhase_ = 0.0f;
+        score_ = 0;
+        level_ = 1;
+        newBest_ = false;
+        medal_ = 0;
+        scrollAccum_ = 0.0f;
+        colsSincePipe_ = 0;
+        lastGapFrame_ = 3;
+        clearCols();
+        synth_.reset();
+    }
+
+    void clearCols() {
+        for (int i = 0; i < kNumCols; ++i) cols_[i] = 0;
+    }
+
+    void setHighScores(const int scores[kNumHighScores]) {
+        for (int i = 0; i < kNumHighScores; ++i) {
+            highScores_[i] = std::max(0, std::min(999, scores[i]));
+        }
+        sortHighScores();
+    }
+
+    void resetHighScores() {
+        for (int i = 0; i < kNumHighScores; ++i) highScores_[i] = 0;
+    }
+
+    void startGame(int difficulty, int audioMode) {
+        difficulty_ = std::max(0, std::min(2, difficulty));
+        playing_ = true;
+        ready_ = true; // hover gently until first flap!
+        screen_ = kScreenPlay;
+        birdY_ = 0.55f;
+        birdVel_ = 0.0f;
+        hoverPhase_ = 0.0f;
+        score_ = 0;
+        level_ = 1;
+        newBest_ = false;
+        medal_ = 0;
+        scrollAccum_ = 0.0f;
+        colsSincePipe_ = 4; // first pipe enters soon after launch
+        lastGapFrame_ = 3;
+        clearCols();
+        if (audioMode == kAudioFull) {
+            synth_.playFlap();
+        }
+    }
+
+    void stopGame(int targetScreen) {
+        playing_ = false;
+        ready_ = false;
+        screen_ = targetScreen;
+        clearCols();
+    }
+
+    // Flap triggered by ANY pad, ANY keyboard key, OR touchscreen tap!
+    void triggerFlap(int audioMode, int midiNote = 60) {
+        rng_ ^= static_cast<uint32_t>(midiNote * 2654435761u) + totalSamples_;
+
+        if (!playing_) {
+            if (audioMode != kAudioMute) {
+                synth_.playChirp(midiNote);
+            }
+            return;
+        }
+
+        if (ready_) {
+            ready_ = false;
+        }
+
+        // Crisp upward impulse (tuned per difficulty so it feels great on MPC pads & touch!)
+        float impulse = (difficulty_ == kDiffEasy) ? 0.56f : (difficulty_ == kDiffTurbo ? 0.68f : 0.62f);
+        birdVel_ = impulse;
+
+        if (audioMode != kAudioMute) {
+            synth_.playFlap();
+        }
+    }
+
+    void processBlock(float* outL, float* outR, int numFrames, float masterGain, int audioMode) {
+        totalSamples_ += static_cast<uint32_t>(numFrames);
+        float dt = static_cast<float>(numFrames) / static_cast<float>(sr_);
+
+        if (playing_) {
+            updateFlight(dt, audioMode);
+        }
+
+        float gain = (audioMode == kAudioMute) ? 0.0f : masterGain;
+        synth_.render(outL, outR, numFrames, gain);
+    }
+
+    // Accessors
+    int screen() const { return screen_; }
+    bool isPlaying() const { return playing_; }
+    bool isReady() const { return ready_; }
+    float birdY() const { return birdY_; }
+    int colFrame(int c) const { return (c >= 0 && c < kNumCols) ? cols_[c] : 0; }
+    int score() const { return score_; }
+    int level() const { return level_; }
+    bool newBest() const { return newBest_; }
+    int medal() const { return medal_; }
+    int highScore(int r) const { return (r >= 0 && r < kNumHighScores) ? highScores_[r] : 0; }
+
+private:
+    uint32_t nextRng() {
+        rng_ ^= rng_ << 13;
+        rng_ ^= rng_ >> 17;
+        rng_ ^= rng_ << 5;
+        return rng_;
+    }
+
+    void sortHighScores() {
+        std::sort(highScores_, highScores_ + kNumHighScores, [](int a, int b) { return a > b; });
+    }
+
+    void crash(int audioMode) {
+        playing_ = false;
+        ready_ = false;
+        screen_ = kScreenGameOver;
+
+        // Compute medal: 5+ Bronze, 15+ Silver, 30+ Gold, 50+ Platinum
+        if (score_ >= 50)      medal_ = 4;
+        else if (score_ >= 30) medal_ = 3;
+        else if (score_ >= 15) medal_ = 2;
+        else if (score_ >= 5)  medal_ = 1;
+        else                   medal_ = 0;
+
+        // Record high score
+        newBest_ = false;
+        if (score_ > 0) {
+            int prevTop = highScores_[0];
+            if (score_ > highScores_[kNumHighScores - 1]) {
+                highScores_[kNumHighScores - 1] = score_;
+                sortHighScores();
+                newBest_ = (score_ > prevTop);
+            }
+        }
+
+        if (audioMode == kAudioFull) {
+            synth_.playCrash(newBest_);
+        } else if (audioMode == kAudioSfxOnly) {
+            synth_.playCrash(false);
+        }
+    }
+
+    void updateFlight(float dt, int audioMode) {
+        if (ready_) {
+            // Gentle bobbing while waiting for first pad/key/screen tap
+            hoverPhase_ += dt * 4.5f;
+            if (hoverPhase_ > 6.2831853f) hoverPhase_ -= 6.2831853f;
+            birdY_ = 0.55f + 0.045f * std::sin(hoverPhase_);
+            return;
+        }
+
+        // Gravity & vertical velocity
+        float gravity = (difficulty_ == kDiffEasy) ? 1.42f : (difficulty_ == kDiffTurbo ? 2.05f : 1.72f);
+        birdVel_ -= gravity * dt;
+        if (birdVel_ < -1.25f) birdVel_ = -1.25f;
+        birdY_ += birdVel_ * dt;
+
+        // Ceiling clamp (don't insta-kill at ceiling, just bonk gently!)
+        if (birdY_ > 0.96f) {
+            birdY_ = 0.96f;
+            if (birdVel_ > 0.0f) birdVel_ = 0.0f;
+        }
+        // Ground crash!
+        if (birdY_ <= 0.02f) {
+            birdY_ = 0.02f;
+            crash(audioMode);
+            return;
+        }
+
+        // Scroll pipes left (speed increases gradually with score/level!)
+        level_ = std::min(9, 1 + score_ / 5);
+        float baseColsPerSec = (difficulty_ == kDiffEasy) ? 3.2f : (difficulty_ == kDiffTurbo ? 4.8f : 4.0f);
+        float speedRamp = 1.0f + std::min(0.65f, static_cast<float>(score_) * 0.015f);
+        float colsPerSec = baseColsPerSec * speedRamp;
+
+        scrollAccum_ += dt * colsPerSec;
+        if (scrollAccum_ >= 1.0f) {
+            scrollAccum_ -= 1.0f;
+            int prevAtBird = cols_[kBirdCol];
+
+            // Shift all 20 columns one slot left
+            for (int c = 0; c < kNumCols - 1; ++c) {
+                cols_[c] = cols_[c + 1];
+            }
+
+            // Pipe spacing (in columns): Easy=8, Normal=7, Turbo=6
+            int spacing = (difficulty_ == kDiffEasy) ? 8 : (difficulty_ == kDiffTurbo ? 6 : 7);
+            colsSincePipe_++;
+            if (colsSincePipe_ >= spacing) {
+                colsSincePipe_ = 0;
+                // Choose next gap height (1..5), avoiding impossible jumps > 2 steps away
+                int delta = static_cast<int>(nextRng() % 5u) - 2; // -2..+2
+                int nextGap = std::max(1, std::min(5, lastGapFrame_ + delta));
+                if (nextGap == lastGapFrame_) {
+                    nextGap = (nextGap >= 3) ? (nextGap - 1) : (nextGap + 1);
+                }
+                lastGapFrame_ = nextGap;
+                cols_[kNumCols - 1] = nextGap;
+            } else {
+                cols_[kNumCols - 1] = 0;
+            }
+
+            // Score +1 when a pipe just passed safely behind the bird!
+            if (prevAtBird != 0 && cols_[kBirdCol - 1] == prevAtBird) {
+                score_ = std::min(999, score_ + 1);
+                if (audioMode != kAudioMute) {
+                    if (score_ % 10 == 0 && audioMode == kAudioFull) {
+                        synth_.playLevelUp();
+                    } else {
+                        synth_.playScore();
+                    }
+                }
+            }
+        }
+
+        // Pipe collision check at the bird's column (kBirdCol)
+        int pipeFrame = cols_[kBirdCol];
+        if (pipeFrame >= 1 && pipeFrame <= 5) {
+            float gapCenter = gapCenterForFrame(pipeFrame);
+            // Generous, fair arcade hitbox half-height (matches the visual gap opening!)
+            float halfGap = (difficulty_ == kDiffEasy) ? 0.165f : (difficulty_ == kDiffTurbo ? 0.132f : 0.148f);
+            if (std::fabs(birdY_ - gapCenter) > halfGap) {
+                crash(audioMode);
+                return;
+            }
+        }
+    }
+
+    double sr_ = 44100.0;
+    uint32_t totalSamples_ = 0;
+    uint32_t rng_ = 0xB12DF1A9u;
+
+    int screen_ = kScreenMenu;
+    bool playing_ = false;
+    bool ready_ = true;
+    int difficulty_ = kDiffNormal;
+
+    float birdY_ = 0.55f;
+    float birdVel_ = 0.0f;
+    float hoverPhase_ = 0.0f;
+    float scrollAccum_ = 0.0f;
+    int colsSincePipe_ = 0;
+    int lastGapFrame_ = 3;
+
+    int score_ = 0;
+    int level_ = 1;
+    bool newBest_ = false;
+    int medal_ = 0;
+
+    int cols_[kNumCols] = {};
+    int highScores_[kNumHighScores] = {0, 0, 0, 0, 0};
+
+    FlapSynth synth_;
+};
+
+} // namespace flapperz

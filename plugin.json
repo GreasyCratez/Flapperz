@@ -1,0 +1,18 @@
+{
+  "name": "Flapperz",
+  "manufacturer": "GreasyCratez",
+  "version": "0.1.0",
+  "sdk-version": "1.2",
+  "format": "vst2",
+  "kind": "instrument",
+  "uid": "Flpr",
+  "numInputs": 0,
+  "numOutputs": 2,
+  "category": "Synth",
+  "file32": "VST/flapperz-arm32.so",
+  "file64": "VST/flapperz-arm64.so",
+  "description": "Flapperz: an arcade tap-to-flap game instrument for Akai MPC standalone. Any pad, any keyboard key, or tapping the screen flaps the bird through scrolling pipes, with 7-segment LED scores, medals, high scores, and synthesized arcade SFX.",
+  "author": "GreasyCratez",
+  "url": "https://greasy.wtf",
+  "license": "MIT"
+}

@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "id": "flapperz",
+  "kind": "instrument",
+  "style": "experimental",
+  "family": "Synth",
+  "tags": [
+    "novelty",
+    "sfx",
+    "chiptune"
+  ],
+  "clap": [
+    "instrument",
+    "synthesizer",
+    "stereo"
+  ],
+  "vst3": "Instrument|Synth"
+}
