@@ -9,9 +9,8 @@
 //   - ANY MIDI Note On (any pad, any key, any octave) OR touchscreen tap triggers flap().
 //   - Bird vertical position birdY in [0.0 (ground) .. 1.0 (ceiling)], rendered smoothly
 //     via a vertical TrackAndThumb Slider with bird.png.
-//   - 20 scrolling pipe columns (col 0 = left edge .. col 19 = right edge), bird sits at col 4.
-//     Each column frame is 0 (empty sky) or 1..5 (pipe with gap at 5 heights from high to low).
-//   - Collision uses the exact same column index & gap vertical bounds as the rendered pipes.
+//   - Pipes have a continuous position in screen pixels, so they can glide instead of stepping. The bird stands still
+//     at the left; collisions use the same pixels the skin draws (pipe_1..5.png and bird.png).
 
 #pragma once
 
@@ -21,8 +20,15 @@
 
 namespace flapperz {
 
-constexpr int kNumCols       = 20;
-constexpr int kBirdCol       = 4;
+constexpr float kColPx      = 60.0f;    // the speed and spacing tables count in columns of this many pixels
+constexpr float kFieldW     = 1280.0f;  // playfield: x 0..1280, y 96..566
+constexpr float kFieldH     = 470.0f;
+constexpr float kPipeW      = 60.0f;
+constexpr float kBirdH      = 54.0f;    // bird.png
+constexpr float kBirdHitL   = 304.0f;   // the part of the bird (272..348) that can hit a pipe: fair, not strict
+constexpr float kBirdHitR   = 320.0f;
+constexpr int   kMaxPipes   = 6;        // at most 5 are on screen (Turbo: one every 360 px)
+
 constexpr int kNumHighScores = 5;
 constexpr int kMaxSfxVoices  = 10;
 
@@ -46,14 +52,24 @@ enum AudioMode : int {
     kAudioMute    = 2
 };
 
-// Gap vertical center (in birdY coordinates: 0.0 = ground, 1.0 = top of sky)
-// Matches pipe_col.png frames 1..5!
-// Frame 1 = high gap (near top), Frame 5 = low gap (near ground).
-inline float gapCenterForFrame(int frame) {
+// Where the middle of each gap is drawn, as a fraction of the field's height from the ground.
+// Matches pipe_1..5.png: 1 = high gap (near top), 5 = low gap (near ground).
+inline float gapDrawnAt(int frame) {
     static constexpr float kCenters[6] = {0.5f, 0.74f, 0.62f, 0.50f, 0.38f, 0.26f};
-    if (frame < 1 || frame > 5) return 0.5f;
-    return kCenters[frame];
+    return (frame < 1 || frame > 5) ? 0.5f : kCenters[frame];
 }
+
+// The birdY that puts the middle of the bird in the middle of that gap (the bird's travel is the field minus its height).
+inline float gapCenterForFrame(int frame) {
+    return (gapDrawnAt(frame) * kFieldH - kBirdH * 0.5f) / (kFieldH - kBirdH);
+}
+
+struct Pipe {
+    bool  on = false;
+    float x = 0.0f;       // left edge in screen pixels
+    int   gap = 3;        // 1..5
+    bool  scored = false;
+};
 
 // Lightweight polyphonic retro arcade SFX synth
 class FlapSynth {
@@ -206,15 +222,14 @@ public:
         level_ = 1;
         newBest_ = false;
         medal_ = 0;
-        scrollAccum_ = 0.0f;
-        colsSincePipe_ = 0;
+        sincePipe_ = 0.0f;
         lastGapFrame_ = 3;
-        clearCols();
+        clearPipes();
         synth_.reset();
     }
 
-    void clearCols() {
-        for (int i = 0; i < kNumCols; ++i) cols_[i] = 0;
+    void clearPipes() {
+        for (Pipe& p : pipes_) p.on = false;
     }
 
     void setHighScores(const int scores[kNumHighScores]) {
@@ -240,10 +255,9 @@ public:
         level_ = 1;
         newBest_ = false;
         medal_ = 0;
-        scrollAccum_ = 0.0f;
-        colsSincePipe_ = 4; // first pipe enters soon after launch
+        sincePipe_ = pipeSpacing() - 80.0f; // first pipe enters soon after launch
         lastGapFrame_ = 3;
-        clearCols();
+        clearPipes();
         if (audioMode == kAudioFull) {
             synth_.playFlap();
         }
@@ -253,7 +267,7 @@ public:
         playing_ = false;
         ready_ = false;
         screen_ = targetScreen;
-        clearCols();
+        clearPipes();
     }
 
     // Flap triggered by ANY pad, ANY keyboard key, OR touchscreen tap!
@@ -297,7 +311,7 @@ public:
     bool isPlaying() const { return playing_; }
     bool isReady() const { return ready_; }
     float birdY() const { return birdY_; }
-    int colFrame(int c) const { return (c >= 0 && c < kNumCols) ? cols_[c] : 0; }
+    const Pipe& pipe(int i) const { return pipes_[i]; }
     int score() const { return score_; }
     int level() const { return level_; }
     bool newBest() const { return newBest_; }
@@ -379,57 +393,60 @@ private:
         float speedRamp = 1.0f + std::min(0.65f, static_cast<float>(score_) * 0.015f);
         float colsPerSec = baseColsPerSec * speedRamp;
 
-        scrollAccum_ += dt * colsPerSec;
-        if (scrollAccum_ >= 1.0f) {
-            scrollAccum_ -= 1.0f;
-            int prevAtBird = cols_[kBirdCol];
+        const float move = dt * colsPerSec * kColPx;
+        // Generous, fair arcade hitbox half-height (matches the visual gap opening!)
+        const float halfGap = (difficulty_ == kDiffEasy) ? 0.165f : (difficulty_ == kDiffTurbo ? 0.140f : 0.148f);
 
-            // Shift all 20 columns one slot left
-            for (int c = 0; c < kNumCols - 1; ++c) {
-                cols_[c] = cols_[c + 1];
-            }
+        for (Pipe& p : pipes_) {
+            if (!p.on) continue;
+            p.x -= move;
+            if (p.x <= -kPipeW) { p.on = false; continue; }
 
-            // Pipe spacing (in columns): Easy=8, Normal=7, Turbo=6
-            int spacing = (difficulty_ == kDiffEasy) ? 8 : (difficulty_ == kDiffTurbo ? 6 : 7);
-            colsSincePipe_++;
-            if (colsSincePipe_ >= spacing) {
-                colsSincePipe_ = 0;
-                // Choose next gap height (1..5), avoiding impossible jumps > 2 steps away
-                int delta = static_cast<int>(nextRng() % 5u) - 2; // -2..+2
-                int nextGap = std::max(1, std::min(5, lastGapFrame_ + delta));
-                if (nextGap == lastGapFrame_) {
-                    nextGap = (nextGap >= 3) ? (nextGap - 1) : (nextGap + 1);
+            // The bird is inside this pipe's gap (2 px of soft edge on each side)
+            if (p.x + 2.0f < kBirdHitR && p.x + kPipeW - 2.0f > kBirdHitL) {
+                if (std::fabs(birdY_ - gapCenterForFrame(p.gap)) > halfGap) {
+                    crash(audioMode);
+                    return;
                 }
-                lastGapFrame_ = nextGap;
-                cols_[kNumCols - 1] = nextGap;
-            } else {
-                cols_[kNumCols - 1] = 0;
             }
-
-            // Score +1 when a pipe just passed safely behind the bird!
-            if (prevAtBird != 0 && cols_[kBirdCol - 1] == prevAtBird) {
+            // Score +1 when a pipe has passed safely behind the bird!
+            if (!p.scored && p.x + kPipeW - 2.0f <= kBirdHitL) {
+                p.scored = true;
                 score_ = std::min(999, score_ + 1);
                 if (audioMode != kAudioMute) {
-                    if (score_ % 10 == 0 && audioMode == kAudioFull) {
-                        synth_.playLevelUp();
-                    } else {
-                        synth_.playScore();
-                    }
+                    if (score_ % 10 == 0 && audioMode == kAudioFull) synth_.playLevelUp();
+                    else synth_.playScore();
                 }
             }
         }
 
-        // Pipe collision check at the bird's column (kBirdCol)
-        int pipeFrame = cols_[kBirdCol];
-        if (pipeFrame >= 1 && pipeFrame <= 5) {
-            float gapCenter = gapCenterForFrame(pipeFrame);
-            // Generous, fair arcade hitbox half-height (matches the visual gap opening!)
-            float halfGap = (difficulty_ == kDiffEasy) ? 0.165f : (difficulty_ == kDiffTurbo ? 0.132f : 0.148f);
-            if (std::fabs(birdY_ - gapCenter) > halfGap) {
-                crash(audioMode);
-                return;
+        sincePipe_ += move;
+        const float spacing = pipeSpacing();
+        if (sincePipe_ >= spacing) {
+            sincePipe_ -= spacing;
+            for (Pipe& p : pipes_) {
+                if (p.on) continue;
+                p.on = true;
+                p.scored = false;
+                p.x = kFieldW - sincePipe_;     // just outside the right edge
+                p.gap = nextGap();
+                break;
             }
         }
+    }
+
+    // Pipe spacing: Easy 8 columns, Normal 7, Turbo 6
+    float pipeSpacing() const {
+        return kColPx * ((difficulty_ == kDiffEasy) ? 8.0f : (difficulty_ == kDiffTurbo ? 6.0f : 7.0f));
+    }
+
+    // Next gap height (1..5), avoiding impossible jumps > 2 steps away
+    int nextGap() {
+        const int delta = static_cast<int>(nextRng() % 5u) - 2; // -2..+2
+        int g = std::max(1, std::min(5, lastGapFrame_ + delta));
+        if (g == lastGapFrame_) g = (g >= 3) ? (g - 1) : (g + 1);
+        lastGapFrame_ = g;
+        return g;
     }
 
     double sr_ = 44100.0;
@@ -444,8 +461,7 @@ private:
     float birdY_ = 0.55f;
     float birdVel_ = 0.0f;
     float hoverPhase_ = 0.0f;
-    float scrollAccum_ = 0.0f;
-    int colsSincePipe_ = 0;
+    float sincePipe_ = 0.0f;    // pixels scrolled since the last pipe came in
     int lastGapFrame_ = 3;
 
     int score_ = 0;
@@ -453,7 +469,7 @@ private:
     bool newBest_ = false;
     int medal_ = 0;
 
-    int cols_[kNumCols] = {};
+    Pipe pipes_[kMaxPipes];
     int highScores_[kNumHighScores] = {0, 0, 0, 0, 0};
 
     FlapSynth synth_;

@@ -7,13 +7,20 @@
 //   ANY MPC Pad / ANY Keyboard Key (MIDI Note On) OR Touchscreen Tap (flap_tap toggle)
 //     -> Flapperz Flight Engine ->
 //        1. Stereo Arcade SFX Synth (wing flap, score coin ding, level-up, crash smack)
-//        2. Throttled audio-thread parameter reports (~18 Hz, <= 8 per block, quiet 2 s after load)
-//           driving the smooth vertical TrackAndThumb bird, 20 pipe columns, and red 7-segment LEDs.
+//        2. Audio-thread parameter reports (60 a second, <= 18 per block, quiet 2 s after load)
+//           driving the bird, the gliding pipes, and red 7-segment LEDs.
+//
+// How the picture stays fast: the MPC redraws the whole box of every control whose value changed. One pipe slider
+// across the screen would redraw the full playfield for each frame, so the field is cut into 12 lanes of 120 px. A lane
+// has a gap number (0 = no pipe here) and a fine position; only lanes with a pipe in them move, so a frame redraws about
+// 180 px per pipe plus the bird. A pipe that leaves a lane is shown in the next one first and then hidden in the old
+// one, at the same pixel, so the change of lane cannot be seen.
 
 #include "mpc_plugin.h"
 #include "gc_preset_report.h"
 #include "FlapperzEngine.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -30,8 +37,8 @@ public:
         kBirdY,            // Float 0..1: Bird vertical height (drives TrackAndThumb slider)
         kReady,            // Bool: 1 while hovering in "TAP / HIT ANY PAD!" state
 
-        kCol0,             // 8..27: 20 scrolling pipe columns (0=sky, 1..5=pipe gap heights)
-        kColLast = kCol0 + flapperz::kNumCols - 1,
+        kCol0,             // 8..19: the pipe in each of the 12 lanes (0=sky, 1..5=pipe gap heights)
+        kColLast = kCol0 + 19, // 20..27: columns of 0.1.0, no longer used (the parameter order is permanent)
 
         kScoreD2,          // 28: Score 100s LED (0..9, 10=blank)
         kScoreD1,          // 29: Score 10s LED
@@ -65,15 +72,23 @@ public:
         kHi5D1,
         kHi5D0,
 
+        kLaneX0,           // 57..68: where the pipe is inside its lane (0 = left end, 1 = right end)
+        kLaneXLast = kLaneX0 + 11,
+
         kNumParams
     };
+
+    static constexpr int   kLanes   = 12;
+    static constexpr float kLanePx  = 120.0f;   // a pipe's travel inside a lane; lane 0 starts at x = -60
+    static constexpr double kUiRate = 60.0;     // screen updates a second
+    static constexpr int   kPerBlock = 18;      // most reports in one audio block (Turbo: five pipes can change lanes at once)
 
     static mpc::PluginInfo makeInfo() {
         mpc::PluginInfo info;
         info.name         = "Flapperz";
         info.vendor       = "GreasyCratez";
         info.uniqueId     = MPC_FOURCC('F','l','p','r');
-        info.version      = 1000; // 0.1.0
+        info.version      = 2000; // 0.2.0
         info.isInstrument = true;
         info.numInputs    = 0;
         info.numOutputs   = 2;
@@ -93,7 +108,7 @@ public:
         addParam(mpc::floatParam("bird_y", "Bird Y", 0.0f, 1.0f, 0.55f, "", 3));
         addParam(mpc::boolParam("ready_flag", "Ready", true));
 
-        for (int c = 0; c < flapperz::kNumCols; ++c) {
+        for (int c = 0; c < 20; ++c) {
             char id[16], name[16];
             std::snprintf(id, sizeof(id), "col_%d", c);
             std::snprintf(name, sizeof(name), "Col %d", c + 1);
@@ -129,6 +144,12 @@ public:
             addParam(mpc::intParam(id1, n1, 0, 10, 10));
             addParam(mpc::intParam(id0, n0, 0, 10, 0));
         }
+        for (int c = 0; c < kLanes; ++c) {      // new in 0.2.0, at the end
+            char id[16], name[16];
+            std::snprintf(id, sizeof(id), "lane_x_%d", c);
+            std::snprintf(name, sizeof(name), "Lane %d X", c + 1);
+            addParam(mpc::floatParam(id, name, 0.0f, 1.0f, 0.0f, "", 3));
+        }
 
         auto makeProg = [this](float vol, int diff, int audio) {
             std::vector<float> v((size_t)numParams(), 0.0f);
@@ -148,6 +169,7 @@ public:
             dirty_[i] = false;
         }
         lastSentBirdY_ = -1.0f;
+        for (float& x : lastSentLaneX_) x = -1.0f;
         engine_.prepare(44100.0);
     }
 
@@ -197,6 +219,7 @@ public:
                 dirty_[i] = false;
             }
             lastSentBirdY_ = get(kBirdY);
+            for (int c = 0; c < kLanes; ++c) lastSentLaneX_[c] = get(kLaneX0 + c);
             lastFlapTapSeen_ = getBool(kFlapTap) ? 1 : 0;
 
             // Clear any button triggers that arrived during effSetChunk / project load
@@ -262,17 +285,19 @@ public:
             return;
         }
 
-        // Update UI parameters at ~18 Hz while flying (<= 8 notifications/block)
+        // Move the picture 60 times a second while flying. The remainder is carried over, so the rate is right at any
+        // block size.
         if (engine_.isPlaying() || uiNeedsSync_) {
             uiTickSamples_ -= ctx.numFrames;
             if (uiTickSamples_ <= 0) {
-                uiTickSamples_ = static_cast<int>(ctx.sampleRate / 18.0);
+                const int period = static_cast<int>(ctx.sampleRate / kUiRate);
+                uiTickSamples_ = std::max(0, uiTickSamples_ + period);
                 syncStateToParams(true);
                 if (!engine_.isPlaying()) uiNeedsSync_ = false;
             }
         }
 
-        flushDirtyNotifications(8);
+        flushDirtyNotifications(kPerBlock);
     }
 
 private:
@@ -296,24 +321,36 @@ private:
         if (markDirty) dirty_[idx] = true;
     }
 
-    void writeBirdY(float y, bool markDirty) {
-        // Quantize to ~0.004 (~2 px) so we don't spam micro-changes
-        if (std::fabs(y - lastSentBirdY_) < 0.004f) return;
-        lastSentBirdY_ = y;
+    // Moving parts: a change below about a third of a pixel is not worth a redraw.
+    void writeMotion(int idx, float& last, float v, float step, bool markDirty) {
+        if (std::fabs(v - last) < step) return;
+        last = v;
         suppressParamEcho_ = true;
-        set(kBirdY, y);
+        set(idx, v);
         suppressParamEcho_ = false;
-        if (markDirty) dirty_[kBirdY] = true;
+        if (markDirty) dirty_[idx] = true;
+    }
+
+    void syncPipes(bool markDirty) {
+        int gap[kLanes] = {};
+        for (int i = 0; i < flapperz::kMaxPipes; ++i) {
+            const flapperz::Pipe& p = engine_.pipe(i);
+            if (!p.on) continue;
+            const float at = (p.x + flapperz::kPipeW) / kLanePx;        // in lanes; pipes are 3 lanes apart or more
+            const int lane = std::max(0, std::min(kLanes - 1, static_cast<int>(at)));
+            gap[lane] = p.gap;
+            writeMotion(kLaneX0 + lane, lastSentLaneX_[lane], std::max(0.0f, std::min(1.0f, at - static_cast<float>(lane))),
+                        0.0025f, markDirty);
+        }
+        for (int c = 0; c < 20; ++c) writeIntParam(kCol0 + c, c < kLanes ? gap[c] : 0, markDirty);
     }
 
     void syncStateToParams(bool markDirty) {
         writeIntParam(kScreen, engine_.screen(), markDirty);
-        writeBirdY(engine_.birdY(), markDirty);
+        writeMotion(kBirdY, lastSentBirdY_, engine_.birdY(), 0.0008f, markDirty);
         writeIntParam(kReady, engine_.isReady() ? 1 : 0, markDirty);
 
-        for (int c = 0; c < flapperz::kNumCols; ++c) {
-            writeIntParam(kCol0 + c, engine_.colFrame(c), markDirty);
-        }
+        syncPipes(markDirty);
 
         int sd2, sd1, sd0;
         split3Digits(engine_.score(), sd2, sd1, sd0);
@@ -346,14 +383,17 @@ private:
 
     void flushDirtyNotifications(int budget) {
         int sent = 0;
-        // Always prioritize Bird Y & Screen first so flight feels ultra-responsive!
-        for (int p : {kScreen, kBirdY, kReady}) {
-            if (dirty_[p] && sent < budget) {
-                dirty_[p] = false;
-                notifyHostParameterChanged(p);
-                sent++;
-            }
-        }
+        auto send = [&](int p) {
+            if (!dirty_[p] || sent >= budget) return;
+            dirty_[p] = false;
+            notifyHostParameterChanged(p);
+            sent++;
+        };
+        // What moves goes first. Lanes from left to right, position before gap: a pipe always walks to the lane on its
+        // left, so it is in place and shown there before it is hidden in the lane it left.
+        for (int p : {kScreen, kBirdY, kReady}) send(p);
+        for (int c = 0; c < kLanes; ++c) send(kLaneX0 + c);
+        for (int c = 0; c < kLanes; ++c) send(kCol0 + c);
         for (int i = 0; i < kNumParams && sent < budget; ++i) {
             int idx = (flushCursor_ + i) % kNumParams;
             if (dirty_[idx]) {
@@ -381,6 +421,7 @@ private:
 
     int   lastSentInt_[kNumParams];
     float lastSentBirdY_ = -1.0f;
+    float lastSentLaneX_[kLanes];
     bool  dirty_[kNumParams];
 
     flapperz::GameEngine engine_;

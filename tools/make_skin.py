@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Flapperz skin generator: retro sky arcade UI, glossy 3D pipes (20 columns),
+"""Flapperz skin generator: retro sky arcade UI, glossy 3D pipes (12 gliding lanes),
 smooth TrackAndThumb flying bird, glowing red 7-segment LED scores, medals,
 Main Menu, High Scores, Options, Game Over, and browser_images.
 
@@ -159,14 +159,15 @@ def draw_bird(size=(76, 54)):
     return im
 
 
-def make_pipe_column_filmstrip(fw=60, fh=470):
-    """6-frame vertical pipe filmstrip:
-        0: Empty sky (fully transparent)
-        1..5: Glossy 3D green upper + lower pipe pair with gap at heights:
-              0.74, 0.62, 0.50, 0.38, 0.26 (from bottom/ground, matching FlapperzEngine.h!)
+PIPE_W, FIELD_Y, FIELD_H = 60, 96, 470
+LANES, LANE_PX = 12, 120        # as in src/Flapperz.cpp: lane n's pipe travels from x = -60 + 120 n over 120 px
+
+
+def make_pipes(fw=PIPE_W, fh=FIELD_H):
+    """pipe_1..5: glossy 3D green upper + lower pipe pair with the gap at heights
+    0.74, 0.62, 0.50, 0.38, 0.26 (from bottom/ground, matching FlapperzEngine.h!)
     """
-    nframes = 6
-    strip = Image.new("RGBA", (fw, fh * nframes), (0, 0, 0, 0))
+    out = []
     gap_centers = [0.50, 0.74, 0.62, 0.50, 0.38, 0.26]
     gap_h = 144  # generous, fair opening matching hitbox
 
@@ -182,7 +183,7 @@ def make_pipe_column_filmstrip(fw=60, fh=470):
         d.rectangle([x0, y0, x1, y1], outline=C_PIPE_OUT + (255,), width=3)
 
     cap_h = 26
-    for idx in range(1, nframes):
+    for idx in range(1, 6):
         fr = Image.new("RGBA", (fw, fh), (0, 0, 0, 0))
         d = ImageDraw.Draw(fr)
         # Convert birdY (0=bottom, 1=top) to screen y (0=top, fh=bottom)
@@ -197,9 +198,9 @@ def make_pipe_column_filmstrip(fw=60, fh=470):
         draw_pipe_body(d, 5, gap_bot + cap_h - 2, fw - 5, fh + 2)
         draw_pipe_body(d, 1, gap_bot, fw - 1, gap_bot + cap_h)
 
-        strip.paste(fr, (0, idx * fh))
+        out.append(fr)
 
-    return strip
+    return out
 
 
 def make_led_digit_filmstrip(fw=34, fh=54):
@@ -262,9 +263,8 @@ def make_level_filmstrip(fw=64, fh=54):
     return strip
 
 
-def make_ready_filmstrip(fw=680, fh=68):
-    """2-frame GET READY prompt: 0=transparent, 1=TAP / HIT ANY PAD OR KEY TO FLAP!"""
-    strip = Image.new("RGBA", (fw, fh * 2), (0, 0, 0, 0))
+def make_ready(fw=680, fh=68):
+    """GET READY prompt: TAP / HIT ANY PAD OR KEY TO FLAP! (its entry is hidden while flying)"""
     f1 = Image.new("RGBA", (fw, fh), (0, 0, 0, 0))
     d = ImageDraw.Draw(f1)
     d.rounded_rectangle([4, 4, fw - 5, fh - 5], radius=16,
@@ -272,8 +272,7 @@ def make_ready_filmstrip(fw=680, fh=68):
     font = load_font("ArchivoBlack-Regular.ttf", 24)
     draw_comic_text(f1, "TAP SCREEN OR HIT ANY PAD / KEY TO FLAP!", fw // 2, fh // 2,
                     font, (255, 248, 170), outline=(18, 22, 48), stroke=3, shadow=(2, 2))
-    strip.paste(f1, (0, fh))
-    return strip
+    return f1
 
 
 def make_medal_filmstrip(fw=260, fh=90):
@@ -512,7 +511,7 @@ def make_browser_images():
 def entry_image_regular(name, img, x, y, w, h, cond=None):
     b = {"version": 2 if cond else 1, "acceptsHWFocus": "No", "showWhenDataModelInvalid": "Show",
          "whenVisible": "Always", "boundsType": "Absolute", "bounds": f"{x} {y} {w} {h}"}
-    if cond: b["additionalInvalidatingHandles"] = [cond]
+    if cond: b["additionalInvalidatingHandles"] = [cond] if isinstance(cond, str) else list(cond)
     return {"version": 2, "componentData": {"version": 1, "name": name, "type": "Image",
             "data": {"version": 2, "imageType": "Regular", "colour": "0", "image": img}},
             "handle remapping": {"version": 1, "map": []}, "bounds": b}
@@ -521,19 +520,19 @@ def entry_image_regular(name, img, x, y, w, h, cond=None):
 def entry_image_filmstrip(name, img, nframes, param_idx, x, y, w, h, cond=None):
     b = {"version": 2 if cond else 1, "acceptsHWFocus": "No", "showWhenDataModelInvalid": "Hide",
          "whenVisible": "Always", "boundsType": "Absolute", "bounds": f"{x} {y} {w} {h}"}
-    if cond: b["additionalInvalidatingHandles"] = [cond]
+    if cond: b["additionalInvalidatingHandles"] = [cond] if isinstance(cond, str) else list(cond)
     return {"version": 2, "componentData": {"version": 1, "name": name, "type": "Image",
             "data": {"version": 2, "imageType": "FilmStrip", "colour": "0", "image": img,
                      "numFrames": nframes, "handleName": f"Parameter {param_idx}"}},
             "handle remapping": {"version": 1, "map": []}, "bounds": b}
 
 
-def entry_bird_slider(name, thumb_img, param_idx, x, y, w, h, cond=None):
+def entry_sprite(name, thumb_img, param_idx, x, y, w, h, cond=None, direction="Vertical"):
     b = {"version": 2 if cond else 1, "acceptsHWFocus": "No", "showWhenDataModelInvalid": "Hide",
          "whenVisible": "Always", "boundsType": "Absolute", "bounds": f"{x} {y} {w} {h}"}
-    if cond: b["additionalInvalidatingHandles"] = [cond]
+    if cond: b["additionalInvalidatingHandles"] = [cond] if isinstance(cond, str) else list(cond)
     return {"version": 2, "componentData": {"version": 1, "name": name, "type": "Slider",
-            "data": {"version": 3, "sliderType": "TrackAndThumb", "direction": "Vertical",
+            "data": {"version": 3, "sliderType": "TrackAndThumb", "direction": direction,
                      "thumbImage": thumb_img, "thumbTrackVisible": False, "revealedImage": "",
                      "handleName": f"Parameter {param_idx}"}},
             "handle remapping": {"version": 1, "map": []}, "bounds": b}
@@ -542,7 +541,7 @@ def entry_bird_slider(name, thumb_img, param_idx, x, y, w, h, cond=None):
 def entry_button(name, on_img, off_img, button_id, group_n, param_idx, x, y, w, h, cond=None):
     b = {"version": 2 if cond else 1, "acceptsHWFocus": "Yes", "showWhenDataModelInvalid": "Hide",
          "whenVisible": "Always", "boundsType": "Absolute", "bounds": f"{x} {y} {w} {h}"}
-    if cond: b["additionalInvalidatingHandles"] = [cond]
+    if cond: b["additionalInvalidatingHandles"] = [cond] if isinstance(cond, str) else list(cond)
     return {"version": 2, "componentData": {"version": 1, "name": name, "type": "Button",
             "data": {"version": 2, "onImage": on_img, "offImage": off_img, "buttonId": button_id,
                      "numButtonsInGroup": group_n, "handleName": f"Parameter {param_idx}",
@@ -553,7 +552,7 @@ def entry_button(name, on_img, off_img, button_id, group_n, param_idx, x, y, w, 
 def entry_knob(name, img, nframes, param_idx, x, y, w, h, cond=None):
     b = {"version": 2 if cond else 1, "acceptsHWFocus": "Yes", "showWhenDataModelInvalid": "Hide",
          "whenVisible": "Always", "boundsType": "Absolute", "bounds": f"{x} {y} {w} {h}"}
-    if cond: b["additionalInvalidatingHandles"] = [cond]
+    if cond: b["additionalInvalidatingHandles"] = [cond] if isinstance(cond, str) else list(cond)
     return {"version": 2, "componentData": {"version": 1, "name": name, "type": "Knob",
             "data": {"version": 3, "knobType": "FilmStrip", "filmStrip": img, "numFrames": nframes,
                      "invert": False, "dragOrientation": "Vertical", "handleName": f"Parameter {param_idx}"}},
@@ -565,7 +564,7 @@ def check_touch_overlaps(entries):
     for e in entries:
         t = e["componentData"]["type"]
         n = e["componentData"]["name"]
-        if t not in ("Button", "Knob", "Slider") or n == "bird_sprite":
+        if t not in ("Button", "Knob", "Slider") or n.startswith(("bird_sprite", "pipe_")):
             continue
         b = e["bounds"]
         cond = tuple(b.get("additionalInvalidatingHandles", []))
@@ -580,12 +579,24 @@ def check_touch_overlaps(entries):
                     raise RuntimeError(f"Touch overlap on {cond}: {n1} and {n2}")
 
 
+def solid(im):
+    """A background without an alpha channel, over the tab's own colour: it is copied to the screen, not blended."""
+    back = Image.new("RGBA", im.size, (0x38, 0xb2, 0xe0, 255))
+    back.alpha_composite(im)
+    return back.convert("RGB")
+
+
+def cond_met(cond, param_vals):
+    """IndexedEnabling/<step>/<steps>/Parameter N, with param_vals holding whole steps."""
+    _, step, _, handle = cond.split("/")
+    return int(param_vals.get(int(handle.split()[-1]), 0)) == int(step)
+
+
 def render_preview_screen(skins_dir, entries, param_vals, screen_idx):
     canvas = Image.new("RGBA", (W, H), (0, 0, 0, 255))
-    cond_want = f"IndexedEnabling/{screen_idx}/5/Parameter 1"
     for e in entries:
         conds = e["bounds"].get("additionalInvalidatingHandles", [])
-        if conds and cond_want not in conds:
+        if not all(cond_met(c, param_vals) for c in conds):
             continue
         x, y, w, h = [int(float(v)) for v in e["bounds"]["bounds"].split()]
         cd = e["componentData"]
@@ -607,15 +618,19 @@ def render_preview_screen(skins_dir, entries, param_vals, screen_idx):
             img = Image.open(os.path.join(skins_dir, data["thumbImage"])).convert("RGBA")
             pidx = int(data["handleName"].split()[-1])
             val = float(param_vals.get(pidx, 0.55))
-            tx = int(x + (w - img.width) / 2)
-            ty = int(y + (h - img.height) * (1.0 - val))
-            canvas.alpha_composite(img, (tx, ty))
+            if data["direction"] == "Vertical":
+                tx, ty = int(x + (w - img.width) / 2), int(y + (h - img.height) * (1.0 - val))
+            else:
+                tx, ty = int(x + (w - img.width) * val), int(y + (h - img.height) / 2)
+            layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))    # a pipe may hang over the edge
+            layer.paste(img, (tx, ty))
+            canvas.alpha_composite(layer)
         elif t == "Button":
             pidx = int(data["handleName"].split()[-1])
             val = int(param_vals.get(pidx, 0))
             lit = (val == data["buttonId"])
             img = Image.open(os.path.join(skins_dir, data["onImage"] if lit else data["offImage"])).convert("RGBA")
-            canvas.alpha_composite(img, (x, y))
+            canvas.alpha_composite(img.crop((0, 0, min(w, img.width), min(h, img.height))), (x, y))
         elif t == "Knob":
             img = Image.open(os.path.join(skins_dir, data["filmStrip"])).convert("RGBA")
             nf = data["numFrames"]
@@ -658,29 +673,32 @@ def main():
     P_NEWB   = params["New Best"]
     P_MEDAL  = params["Medal"]
     P_HI1D2  = params["R1 100s"]
+    P_LANEX  = params["Lane 1 X"]
 
     os.makedirs(args.out_dir, exist_ok=True)
     make_browser_images()
 
     # Shared sprites & filmstrips
     draw_bird((76, 54)).save(os.path.join(args.out_dir, "bird.png"))
-    make_pipe_column_filmstrip(60, 470).save(os.path.join(args.out_dir, "pipe_col.png"))
+    for i, im in enumerate(make_pipes()):
+        im.save(os.path.join(args.out_dir, f"pipe_{i + 1}.png"))
     make_led_digit_filmstrip(34, 54).save(os.path.join(args.out_dir, "led_digit.png"))
     make_led_digit_filmstrip(48, 76).save(os.path.join(args.out_dir, "led_digit_lg.png"))
     make_level_filmstrip(64, 54).save(os.path.join(args.out_dir, "level_led.png"))
-    make_ready_filmstrip(680, 68).save(os.path.join(args.out_dir, "ready_banner.png"))
+    make_ready(680, 68).save(os.path.join(args.out_dir, "ready_banner.png"))
     make_medal_filmstrip(260, 90).save(os.path.join(args.out_dir, "medal.png"))
     make_new_best_filmstrip(460, 66).save(os.path.join(args.out_dir, "new_best.png"))
     make_vol_knob_strip(84, 65).save(os.path.join(args.out_dir, "vol_knob.png"))
-    # Full-playfield transparent tap catcher (exact size 1280x532)
-    Image.new("RGBA", (1280, 532), (0, 0, 0, 0)).save(os.path.join(args.out_dir, "tap_zone.png"))
+    # Tap catcher. The button takes taps in its whole bounds whatever its picture's size, and the picture is drawn over
+    # everything that moves in every frame: a full-size clear one costs as much as the background. So it is tiny.
+    Image.new("RGBA", (8, 8), (0, 0, 0, 0)).save(os.path.join(args.out_dir, "hit_area.png"))
 
     # Screen backgrounds
-    draw_menu_bg().save(os.path.join(args.out_dir, "bg_menu.png"))
-    draw_play_bg().save(os.path.join(args.out_dir, "bg_play.png"))
-    draw_scores_bg().save(os.path.join(args.out_dir, "bg_scores.png"))
-    draw_options_bg().save(os.path.join(args.out_dir, "bg_options.png"))
-    draw_gameover_bg().save(os.path.join(args.out_dir, "bg_gameover.png"))
+    solid(draw_menu_bg()).save(os.path.join(args.out_dir, "bg_menu.png"))
+    solid(draw_play_bg()).save(os.path.join(args.out_dir, "bg_play.png"))
+    solid(draw_scores_bg()).save(os.path.join(args.out_dir, "bg_scores.png"))
+    solid(draw_options_bg()).save(os.path.join(args.out_dir, "bg_options.png"))
+    solid(draw_gameover_bg()).save(os.path.join(args.out_dir, "bg_gameover.png"))
 
     def save_btn(stem, w, h, label, c_top, c_bot, font_size=34):
         make_arcade_button(w, h, label, c_top, c_bot, lit=False, font_size=font_size).save(
@@ -734,19 +752,23 @@ def main():
         entries.append(entry_image_filmstrip(f"play_bs_{i}", "led_digit.png", 11, pidx, 902 + i * 40, 32, 34, 54, c_play))
     entries.append(entry_button("play_menu", b_menu_s[0], b_menu_s[1], 0, 5, P_SCREEN, 1168, 14, 88, 68, c_play))
 
-    # 20 scrolling pipe columns (x = 40..1240, y = 96..566)
-    for col in range(20):
-        entries.append(entry_image_filmstrip(f"pipe_{col}", "pipe_col.png", 6, P_COL0 + col,
-                                             40 + col * 60, 96, 60, 470, c_play))
+    # Pipes: 12 lanes, each with one slider per gap height, of which at most one is shown. The slider's box is all the
+    # MPC redraws when the pipe moves (180 x 470).
+    for lane in range(LANES):
+        for gap in range(1, 6):
+            entries.append(entry_sprite(f"pipe_{lane}_{gap}", f"pipe_{gap}.png", P_LANEX + lane,
+                                        -PIPE_W + lane * LANE_PX, FIELD_Y, LANE_PX + PIPE_W, FIELD_H,
+                                        [c_play, f"IndexedEnabling/{gap}/6/Parameter {P_COL0 + lane}"], "Horizontal"))
 
-    # Smooth flying bird at Column 4 (x = 272..348, y = 96..566)
-    entries.append(entry_bird_slider("bird_sprite", "bird.png", P_BIRDY, 272, 96, 76, 470, c_play))
+    # Smooth flying bird (x = 272..348, y = 96..566)
+    entries.append(entry_sprite("bird_sprite", "bird.png", P_BIRDY, 272, FIELD_Y, 76, FIELD_H, c_play))
 
     # GET READY prompt (hidden once flying)
-    entries.append(entry_image_filmstrip("ready_msg", "ready_banner.png", 2, P_READY, 300, 128, 680, 68, c_play))
+    entries.append(entry_image_regular("ready_msg", "ready_banner.png", 300, 128, 680, 68,
+                                       [c_play, f"IndexedEnabling/1/2/Parameter {P_READY}"]))
 
     # Full-playfield invisible TAP-TO-FLAP button on top of sky/pipes/bird!
-    entries.append(entry_button("flap_tap_zone", "tap_zone.png", "tap_zone.png", 1, 1, P_FLAP,
+    entries.append(entry_button("flap_tap_zone", "hit_area.png", "hit_area.png", 1, 1, P_FLAP,
                                 0, 96, 1280, 532, c_play))
 
     # --- SCREEN 2: HIGH SCORES ---
@@ -849,7 +871,8 @@ def main():
             P_SCREEN: 1, P_BIRDY: 0.62, P_READY: 0, P_LVL: 3,
             P_SC2: 10, P_SC1: 1, P_SC0: 4,
             P_BS2: 10, P_BS1: 4, P_BS0: 2,
-            P_COL0 + 1: 4, P_COL0 + 8: 2, P_COL0 + 15: 3,
+            P_COL0 + 1: 4, P_LANEX + 1: 0.35, P_COL0 + 4: 2, P_LANEX + 4: 0.85, P_COL0 + 8: 3, P_LANEX + 8: 0.35,
+            P_COL0 + 11: 5, P_LANEX + 11: 0.05,
         }
         render_preview_screen(args.out_dir, entries, play_vals, 1).save(os.path.join(args.preview, "02_play.png"))
         sc_vals = {

@@ -20,13 +20,13 @@ def find_zig_cxx():
 def main():
     out_dir = os.path.join(PROJ, "build", "tests")
     os.makedirs(out_dir, exist_ok=True)
-    exe = os.path.join(out_dir, "test_flapperz" + (".exe" if os.name == "nt" else ""))
-    src = os.path.join(PROJ, "tests", "test_flapperz.cpp")
-    cmd = find_zig_cxx() + ["-std=c++17", "-O2", "-Wall", "-Wextra", src, "-o", exe]
-    r = subprocess.call(cmd)
-    if r != 0:
-        sys.exit(r)
-    sys.exit(subprocess.call([exe]))
+    failed = 0
+    for name in ("test_flapperz", "test_motion"):
+        exe = os.path.join(out_dir, name + (".exe" if os.name == "nt" else ""))
+        src = os.path.join(PROJ, "tests", name + ".cpp")
+        cmd = find_zig_cxx() + ["-std=c++17", "-O2", "-Wall", "-Wextra", "-I", os.path.join(SDK, "framework"), src, "-o", exe]
+        failed |= subprocess.call(cmd) or subprocess.call([exe])
+    sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":

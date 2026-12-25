@@ -74,16 +74,17 @@ static void testAutopilotScoringAndMedals() {
     // Launch with a high keyboard note (e.g. C5 = 84)
     eng.triggerFlap(flapperz::kAudioFull, 84);
 
-    // Simple autopilot: look ahead at nearest pipe (col >= kBirdCol) and flap to track its gap!
+    // Simple autopilot: look ahead at nearest pipe the bird has not passed and flap to track its gap!
     float peak = 0.0f;
     bool finite = true;
     for (int step = 0; step < 300 && eng.isPlaying(); ++step) {
         float targetY = 0.50f;
-        for (int c = flapperz::kBirdCol; c < flapperz::kNumCols; ++c) {
-            int f = eng.colFrame(c);
-            if (f >= 1 && f <= 5) {
-                targetY = flapperz::gapCenterForFrame(f);
-                break;
+        float nearest = 1e9f;
+        for (int i = 0; i < flapperz::kMaxPipes; ++i) {
+            const flapperz::Pipe& p = eng.pipe(i);
+            if (p.on && p.x + flapperz::kPipeW > flapperz::kBirdHitL && p.x < nearest) {
+                nearest = p.x;
+                targetY = flapperz::gapCenterForFrame(p.gap);
             }
         }
         if (eng.birdY() < targetY - 0.04f) {
